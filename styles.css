@@ -1,0 +1,324 @@
+:root {
+      --brand-orange: #f39c12;
+      --brand-orange-dark: #d35400;
+      --brand-orange-soft: #fff5e6;
+      --brand-text: #1f2937;
+      --brand-muted: #6b7280;
+      --shadow-soft: 0 20px 60px rgba(15, 23, 42, 0.14);
+    }
+
+    * {
+      box-sizing: border-box;
+    }
+
+    body {
+      background: linear-gradient(135deg, #fffaf1 0%, #fdf2e9 25%, #f8fafc 100%);
+      color: var(--brand-text);
+      font-family: "Segoe UI", Tahoma, Geneva, Verdana, sans-serif;
+      line-height: 1.5;
+    }
+
+    /* Consistent, polished surfaces across portal views */
+    section.admin-view,
+    section.teacher-view {
+      animation: fadeIn 0.18s ease-out;
+    }
+
+    main {
+      min-width: 0;
+      scroll-behavior: smooth;
+    }
+
+    table {
+      border-spacing: 0;
+    }
+
+    th {
+      letter-spacing: 0.04em;
+    }
+
+    input, select, textarea {
+      border-radius: 0.5rem;
+    }
+
+    button:focus-visible,
+    a:focus-visible {
+      outline: 3px solid rgba(243, 156, 18, 0.65);
+      outline-offset: 2px;
+    }
+
+    /* Custom Brand Colors */
+    .bg-brand-orange { background-color: var(--brand-orange); }
+    .text-brand-orange { color: var(--brand-orange); }
+    .border-brand-orange { border-color: var(--brand-orange); }
+    .hover\:bg-brand-dark:hover { background-color: var(--brand-orange-dark); }
+
+    /* Custom Scrollbar */
+    html, body, * {
+      scrollbar-width: thin;
+      scrollbar-color: var(--brand-orange) #f1f1f1;
+    }
+    ::-webkit-scrollbar { width: 6px; height: 6px; }
+    ::-webkit-scrollbar-track { background: #f1f1f1; }
+    ::-webkit-scrollbar-thumb { background: var(--brand-orange); border-radius: 4px; }
+    ::-webkit-scrollbar-thumb:hover { background: var(--brand-orange-dark); }
+
+    button, input, select, textarea {
+      transition: all 0.2s ease;
+    }
+
+    input, select, textarea {
+      background-color: #ffffff;
+      border: 1px solid #d1d5db;
+    }
+
+    input:focus, select:focus, textarea:focus {
+      outline: none;
+      border-color: var(--brand-orange);
+      box-shadow: 0 0 0 3px rgba(243, 156, 18, 0.12);
+    }
+
+    /* Modal Animation */
+    @keyframes fadeIn {
+      from { opacity: 0; transform: scale(0.95); }
+      to { opacity: 1; transform: scale(1); }
+    }
+    .animate-fade-in { animation: fadeIn 0.2s ease-out forwards; }
+
+    .soft-card {
+      box-shadow: var(--shadow-soft);
+    }
+
+    @media (max-width: 767px) {
+      main {
+        padding: 1rem;
+      }
+
+      .overflow-x-auto {
+        -webkit-overflow-scrolling: touch;
+      }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after {
+        scroll-behavior: auto !important;
+        animation-duration: 0.01ms !important;
+        animation-iteration-count: 1 !important;
+        transition-duration: 0.01ms !important;
+      }
+    }
+    @page {
+  size: letter;
+  margin: 0.5in;
+}
+
+#login-view {
+  background-image: linear-gradient(rgba(0, 0, 0, 0.6), rgba(0, 0, 0, 0.6)),
+    url('https://images.unsplash.com/photo-1523050854058-8df90110c9f1?q=80&w=1600&auto=format&fit=crop');
+  background-size: cover;
+  background-position: center;
+}
+
+.school-header__title {
+  font-weight: 900;
+  font-size: 1.125rem;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  color: #0f172a;
+}
+
+.school-header__subtitle {
+  font-size: 0.75rem;
+  font-weight: 600;
+  color: #6b7280;
+  letter-spacing: 0.12em;
+}
+
+/* ==================== RESPONSIVE TEACHER DIRECTORY (TABLE ON DESKTOP, CARDS ON MOBILE) ==================== */
+#admin-teacher-card-list {
+  display: none;
+}
+
+#view-ad-teachers .dir-table-wrap {
+  display: block;
+  width: 100%;
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+}
+
+@media (max-width: 767px) {
+  #admin-teacher-card-list {
+    display: block;
+  }
+
+  #view-ad-teachers .dir-table-wrap {
+    display: none;
+  }
+}
+
+.teacher-dir-card {
+  background: #ffffff;
+  border: 1px solid #e2e8f0;
+  border-radius: 12px;
+  padding: 16px 20px;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
+}
+
+.teacher-dir-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 7px 0;
+}
+
+.teacher-dir-label {
+  font-size: 13px;
+  font-weight: 700;
+  color: #0f172a;
+  flex-shrink: 0;
+}
+
+.teacher-dir-value {
+  font-size: 13px;
+  color: #1e293b;
+  text-align: right;
+}
+
+.teacher-dir-badges {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.dir-pill-appt {
+  background: #dcfce7;
+  color: #166534;
+  font-size: 12px;
+  font-weight: 600;
+  padding: 3px 10px;
+  border-radius: 9999px;
+}
+
+.dir-pill-appt.is-provisional {
+  background: #ffedd5;
+  color: #9a3412;
+}
+
+.dir-pill-status {
+  background: #dcfce7;
+  color: #166534;
+  font-size: 12px;
+  font-weight: 600;
+  padding: 3px 10px;
+  border-radius: 9999px;
+}
+
+.teacher-dir-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.dir-btn-manage {
+  background: #ffffff;
+  color: #0f172a;
+  border: 1px solid #cbd5e1;
+  border-radius: 8px;
+  padding: 7px 14px;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.dir-btn-manage:hover {
+  background: #f8fafc;
+}
+
+.dir-btn-delete {
+  background: #ffffff;
+  color: #b91c1c;
+  border: 1px solid #cbd5e1;
+  border-radius: 8px;
+  padding: 7px 14px;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.dir-btn-delete:hover {
+  background: #fef2f2;
+}
+
+/* ==================== RESPONSIVE ADMIN PAYROLL ROSTER ==================== */
+#admin-payroll-card-list {
+  display: none;
+}
+
+#view-ad-payroll .payroll-table-wrap {
+  display: block;
+  width: 100%;
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+}
+
+@media (max-width: 767px) {
+  #admin-payroll-card-list {
+    display: block;
+  }
+
+  #view-ad-payroll .payroll-table-wrap {
+    display: none;
+  }
+}
+
+.payroll-roster-card {
+  background: #ffffff;
+  border: 1px solid #e2e8f0;
+  border-radius: 12px;
+  padding: 16px 20px;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
+}
+
+.payroll-roster-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 7px 0;
+}
+
+.payroll-roster-label {
+  font-size: 13px;
+  font-weight: 700;
+  color: #0f172a;
+  flex-shrink: 0;
+}
+
+.payroll-roster-value {
+  font-size: 13px;
+  color: #1e293b;
+  text-align: right;
+}
+
+.payroll-roster-action-wrap {
+  display: flex;
+  justify-content: flex-end;
+  padding-top: 10px;
+}
+
+.payroll-btn-edit {
+  background: #ffffff;
+  color: #0f172a;
+  border: 1px solid #cbd5e1;
+  border-radius: 8px;
+  padding: 8px 16px;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.payroll-btn-edit:hover {
+  background: #f8fafc;
+}

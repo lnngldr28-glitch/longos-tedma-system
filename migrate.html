@@ -1,0 +1,165 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>TedMas - Move data to Supabase</title>
+<script>window.TEDMAS_AUTOBOOT = false;</script>
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+<script src="supabase-config.js"></script>
+<script src="supabase-backend.js"></script>
+<style>
+  body{font-family:"Segoe UI",Tahoma,sans-serif;background:#fff7ec;color:#1f2937;margin:0;padding:24px}
+  .card{max-width:760px;margin:0 auto 16px;background:#fff;border-radius:12px;padding:24px;box-shadow:0 8px 30px rgba(0,0,0,.08);border-top:4px solid #f39c12}
+  h1{font-size:20px;margin:0 0 4px} h2{font-size:15px;margin:0 0 10px}
+  p,li{font-size:14px;line-height:1.5} label{display:block;font-size:12px;font-weight:700;margin:12px 0 4px;text-transform:uppercase;color:#374151}
+  input{width:100%;padding:10px 12px;border:1px solid #d1d5db;border-radius:8px;font-size:14px;box-sizing:border-box}
+  button{background:#f39c12;color:#fff;border:0;padding:11px 18px;border-radius:8px;font-weight:700;cursor:pointer;margin-top:16px;font-size:14px}
+  button:disabled{opacity:.5;cursor:not-allowed} button.sec{background:#374151}
+  table{border-collapse:collapse;width:100%;font-size:13px} td,th{border-bottom:1px solid #eee;padding:6px 8px;text-align:left}
+  pre{background:#111827;color:#d1fae5;padding:12px;border-radius:8px;max-height:320px;overflow:auto;font-size:12px;white-space:pre-wrap}
+  .warn{background:#fff3cd;border-left:4px solid #f39c12;padding:10px 12px;border-radius:6px;font-size:13px}
+  .bad{color:#b91c1c;font-weight:700} .ok{color:#047857;font-weight:700}
+</style>
+</head>
+<body>
+
+<div class="card">
+  <h1>TedMas &rarr; Supabase migration</h1>
+  <p>Ililipat nito ang <b>lahat ng data na nasa browser na ito</b> (teachers, leave, memos, DTR, chats, files, atbp.) papunta sa Supabase.
+     Buksan ito sa <b>parehong browser at parehong address</b> na dating ginagamit ng lumang TedMas, kasi dun nakatago ang data.</p>
+  <div id="cfgWarn" class="warn" style="display:none">Hindi pa napupunan ang <code>supabase-config.js</code>. Ilagay muna ang Project URL at anon key.</div>
+</div>
+
+<div class="card">
+  <h2>1. Nakita sa browser na ito</h2>
+  <div id="found">Checking...</div>
+</div>
+
+<div class="card">
+  <h2>2. Admin account</h2>
+  <p id="stepHint">Kung wala pang admin sa Supabase, ito ang magiging <b>unang admin</b> (kailangan ng Setup Code na itinakda mo sa <code>BOOTSTRAP_CODE</code>).
+     Kung may admin na, mag-login lang gamit ang admin account.</p>
+  <label>Admin ID</label><input id="adminId" autocomplete="off" placeholder="Enter your Admin ID">
+  <label>Admin Password (min 6 characters)</label><input id="adminPw" type="password" autocomplete="off">
+  <label>Admin Full Name (para sa bagong admin)</label><input id="adminName" placeholder="School Administrator">
+  <label>Setup Code (kung unang admin pa lang)</label><input id="setupCode" type="password" autocomplete="off">
+  <button id="go">Start migration</button>
+</div>
+
+<div class="card">
+  <h2>3. Progress</h2>
+  <pre id="log">Waiting...</pre>
+  <div id="report"></div>
+</div>
+
+<script>
+(function () {
+  var B = window.TedMasBackend, $ = function (id) { return document.getElementById(id); };
+  var logEl = $('log');
+  function log(m) { logEl.textContent += (logEl.textContent ? '\n' : '') + m; logEl.scrollTop = 1e9; }
+  logEl.textContent = '';
+
+  if (!B.configured) $('cfgWarn').style.display = 'block';
+
+  // ---- source data: backup (kung nabuksan na ang bagong index.html) o live localStorage
+  var snap = {}, source = 'live localStorage';
+  try {
+    var bk = JSON.parse(localStorage.getItem('tedmas_local_backup') || 'null');
+    if (bk && bk.data) { snap = bk.data; source = 'automatic backup (' + bk.at + ')'; }
+  } catch (_) { }
+  if (!Object.keys(snap).length) {
+    for (var i = 0; i < localStorage.length; i++) { var k = localStorage.key(i); if (k.indexOf('les_') === 0) snap[k] = localStorage.getItem(k); }
+  }
+  function parse(k, d) { try { var v = JSON.parse(snap[k]); return v == null ? d : v; } catch (_) { return d; } }
+  var teachers = parse('les_teachers', []), admins = parse('les_admins', []);
+  var keys = Object.keys(snap).filter(function (k) { return k !== 'les_teachers' && k !== 'les_admins' && k !== 'les_current_user' && k !== 'les_users'; });
+
+  var html = '<p>Source: <b>' + source + '</b></p><table><tr><th>Data</th><th>Count</th></tr>' +
+    '<tr><td>Teachers</td><td>' + teachers.length + '</td></tr>' +
+    '<tr><td>Admin accounts</td><td>' + admins.length + '</td></tr>' +
+    '<tr><td>Other data sets (leave, memos, DTR, chats...)</td><td>' + keys.length + '</td></tr></table>';
+  if (!teachers.length && !keys.length) html += '<p class="bad">Walang nakitang data dito. Siguraduhing nasa tamang browser/address ka.</p>';
+  $('found').innerHTML = html;
+  if (admins[0] && admins[0].id) { $('adminId').value = admins[0].id; $('adminName').value = admins[0].fullname || ''; }
+
+  function esc(s) { return String(s).replace(/[&<>"]/g, function (c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]; }); }
+  function makeTemporaryPassword() {
+    if (!window.crypto || typeof window.crypto.getRandomValues !== 'function') {
+      throw new Error('Secure random password generation is unavailable in this browser.');
+    }
+    var bytes = new Uint8Array(24);
+    window.crypto.getRandomValues(bytes);
+    var binary = '';
+    bytes.forEach(function (byte) { binary += String.fromCharCode(byte); });
+    return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
+  }
+
+  $('go').onclick = async function () {
+    var btn = $('go'); btn.disabled = true;
+    try {
+      if (!B.configured) throw new Error('Fill in supabase-config.js first.');
+      var id = $('adminId').value.trim(), pw = $('adminPw').value, nm = $('adminName').value.trim() || 'School Administrator';
+      if (!id || pw.length < 6) throw new Error('Enter an Admin ID and a password of at least 6 characters.');
+      B.getClient();
+
+      log('Checking server...');
+      var st = await B.callAdmin('bootstrap_status');
+      if (st.error) throw new Error('Edge function error: ' + st.error + '  (na-deploy mo na ba ang admin-users?)');
+      if (st.needsBootstrap) {
+        log('Walang admin pa. Gumagawa ng unang admin: ' + id);
+        var b = await B.callAdmin('bootstrap', { setup_code: $('setupCode').value, login_id: id, password: pw, fullname: nm, data: { position: 'Principal / Administrator' } });
+        if (b.error) throw new Error(b.error);
+      }
+      log('Signing in as ' + id + '...');
+      var me = await B.signIn(id, pw);
+      if (me.role !== 'admin') throw new Error('That account is not an admin.');
+
+      // ---- users
+      var temp = [], users = [];
+      function addUser(e, role) {
+        var login = String(e.id != null ? e.id : (e.employee_id || '')).trim();
+        if (!login || login.toLowerCase() === id.toLowerCase()) return;
+        var p = String(e.password || '');
+        if (p.length < 6) { p = makeTemporaryPassword(); temp.push({ login: login, name: e.fullname || '', pw: p }); }
+        var data = Object.assign({}, e); delete data.password; delete data._uid; delete data.id;
+        users.push({ login_id: login, password: p, fullname: e.fullname || e.name || login, role: role, data: data });
+      }
+      teachers.forEach(function (t) { addUser(t, 'teacher'); });
+      admins.forEach(function (a) { addUser(a, 'admin'); });
+
+      var created = 0, existed = 0, failed = [];
+      for (var i = 0; i < users.length; i += 20) {
+        var res = await B.callAdmin('import_users', { users: users.slice(i, i + 20) });
+        if (res.error) throw new Error(res.error);
+        (res.results || []).forEach(function (r) { if (r.ok) created++; else if (r.exists) existed++; else failed.push(r.login_id + ': ' + r.error); });
+        log('Accounts: ' + Math.min(i + 20, users.length) + '/' + users.length);
+      }
+      log('Accounts created: ' + created + ', already existed: ' + existed + ', failed: ' + failed.length);
+      failed.forEach(function (f) { log('  ! ' + f); });
+
+      await B.refreshProfiles();          // para malaman ang owner ng bawat record
+
+      // ---- records
+      for (var j = 0; j < keys.length; j++) {
+        log('Uploading ' + keys[j] + ' ...');
+        try { await B.pushKey(keys[j], snap[keys[j]]); } catch (e) { log('  ! ' + keys[j] + ': ' + (e.message || e)); }
+      }
+      log('\nDONE. Pwede mo nang buksan ang index.html at mag-login.');
+
+      var rep = '<p class="ok">Tapos na ang migration.</p>';
+      if (temp.length) {
+        rep += '<div class="warn"><b>' + temp.length + ' account(s)</b> ang walang valid na password. Binigyan sila ng cryptographically random na temporary password. Ibahagi ito sa bawat account holder gamit ang secure channel at ipabago pagkatapos mag-login.</div>' +
+          '<table><tr><th>Account ID</th><th>Name</th><th>Temporary password</th></tr>' +
+          temp.map(function (t) { return '<tr><td>' + esc(t.login) + '</td><td>' + esc(t.name) + '</td><td>' + esc(t.pw) + '</td></tr>'; }).join('') + '</table>';
+      }
+      $('report').innerHTML = rep;
+    } catch (e) {
+      log('\nERROR: ' + (e.message || e));
+      $('report').innerHTML = '<p class="bad">' + esc(e.message || e) + '</p>';
+    } finally { btn.disabled = false; }
+  };
+})();
+</script>
+</body>
+</html>
