@@ -5232,6 +5232,7 @@ window.updateTeacherHeaderProfile = updateTeacherHeaderProfile;
 
 const LES_CHATS_STORAGE_KEY = 'les_chats';
 const LES_LEGACY_ADMIN_CHATS_KEY = 'les_admin_chats';
+const LES_CHAT_TABLE = 'chat_messages';
 
 let activeChatTeacherKey = '';
 if (typeof window.currentActiveTeacherId === 'undefined') {
@@ -5239,6 +5240,15 @@ if (typeof window.currentActiveTeacherId === 'undefined') {
 }
 if (typeof activeAdminChatTeacherId === 'undefined') {
   var activeAdminChatTeacherId = '';
+}
+
+let lesChatRealtimeChannel = null;
+let lesRecordsChatChannel = null;
+let lesChatSyncInProgress = false;
+let lesChatInitializedOnce = false;
+
+function createChatMessageId(prefix = 'msg') {
+  return `${prefix}_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
 }
 
 function getSafeStoredTeachers() {
@@ -5257,7 +5267,6 @@ function readUnifiedChats() {
     if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
       chats = parsed;
     } else if (Array.isArray(parsed)) {
-      // Migrate array format if present
       parsed.forEach((msg, idx) => {
         const key = String(msg.teacherId || msg.teacherKey || `teacher_${idx}`).trim();
         if (!key) return;
@@ -5269,7 +5278,7 @@ function readUnifiedChats() {
           };
         }
         chats[key].messages.push({
-          id: msg.id || `msg_${Date.now()}_${idx}`,
+          id: msg.id || createChatMessageId('msg'),
           sender: msg.sender || (msg.senderRole === 'admin' ? 'admin' : 'teacher'),
           senderName: msg.senderName || '',
           text: msg.text || msg.message || '',
@@ -5281,7 +5290,6 @@ function readUnifiedChats() {
     chats = {};
   }
 
-  // One-way migration if legacy les_admin_chats has entries not yet in les_chats
   try {
     const legacy = JSON.parse(localStorage.getItem(LES_LEGACY_ADMIN_CHATS_KEY) || '{}');
     if (legacy && typeof legacy === 'object' && !Array.isArray(legacy)) {
@@ -5620,7 +5628,7 @@ function appendAdminMessageToThread(teacherId, text) {
   }
 
   chats[cleanId].messages.push({
-    id: `msg_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+    id: createChatMessageId('msg'),
     sender: 'admin',
     senderName: 'Principal Admin',
     text: cleanText,
@@ -5651,7 +5659,6 @@ window.sendAdminMessage = function() {
   syncAllLiveChats();
 };
 
-// Backward-compatible wrapper: supports either (text) or DOM event/no args
 function sendAdminChatMessage(arg) {
   if (typeof arg === 'string') {
     const cleanText = arg.trim();
@@ -5867,6 +5874,7 @@ window.sendTeacherMessage = function() {
   }
 
   chats[teacherId].messages.push({
+    id: createChatMessageId('msg'),
     sender: 'teacher',
     senderName: getCurrentTeacherChatNameSafe(teacherId),
     text,
@@ -5914,7 +5922,320 @@ function syncAllLiveChats() {
   }
 }
 
-document.addEventListener('DOMContentLoaded', bindTeacherMessageScroll);
+// ==================== REAL-TIME SUPABASE CHAT SYNC (public.records -> les_chats) ====================
+
+function getLesSupabaseClient() {
+  return window.supabaseClient || window.supabase || null;
+}
+
+function normalizeSupabaseChatRow(row = {}) {
+  const teacherId = String(
+    row.teacher_id ?? row.teacherId ?? row.recipient_id ?? row.conversation_id ?? ''
+  ).trim();
+
+  const rawSender = String(row.sender ?? row.sender_role ?? row.role ?? 'teacher').toLowerCase();
+  const sender = rawSender === 'admin' ? 'admin' : 'teacher';
+
+  const createdAt = row.created_at ? new Date(row.created_at) : new Date();
+  const fallbackTime = Number.isNaN(createdAt.getTime())
+    ? new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+    : createdAt.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+
+  return {
+    teacherId,
+    teacherName: String(row.teacher_name ?? row.teacherName ?? teacherId).trim() || teacherId,
+    message: {
+      id: String(row.id ?? row.message_id ?? createChatMessageId('sb')),
+      sender,
+      senderName:
+        String(
+          row.sender_name ??
+            row.senderName ??
+            (sender === 'admin' ? 'Principal Admin' : row.teacher_name || teacherId)
+        ).trim(),
+      text: String(row.text ?? row.message ?? row.body ?? '').trim(),
+      timestamp: String(row.timestamp ?? row.time ?? fallbackTime).trim(),
+      created_at: row.created_at || new Date().toISOString()
+    }
+  };
+}
+
+function upsertMessageIntoLocalChats(teacherId, teacherName, msg) {
+  const cleanId = String(teacherId || '').trim();
+  if (!cleanId || !msg || !msg.text) return false;
+
+  const chats = readUnifiedChats();
+  if (!chats[cleanId]) {
+    chats[cleanId] = {
+      teacherId: cleanId,
+      teacherName: teacherName || getCurrentTeacherChatNameSafe(cleanId) || cleanId,
+      messages: []
+    };
+  } else if (teacherName && (!chats[cleanId].teacherName || chats[cleanId].teacherName === cleanId)) {
+    chats[cleanId].teacherName = teacherName;
+  }
+
+  if (!Array.isArray(chats[cleanId].messages)) {
+    chats[cleanId].messages = [];
+  }
+
+  const alreadyExists = chats[cleanId].messages.some(existing => {
+    if (msg.id && existing.id && String(existing.id) === String(msg.id)) {
+      return true;
+    }
+    return (
+      String(existing.text || '').trim() === msg.text &&
+      String(existing.sender || '') === msg.sender &&
+      String(existing.timestamp || '') === msg.timestamp
+    );
+  });
+
+  if (alreadyExists) return false;
+
+  chats[cleanId].messages.push(msg);
+  writeUnifiedChats(chats);
+  return true;
+}
+
+window.syncChatThreadToPublicRecords = async function(teacherId) {
+  const cleanId = String(teacherId || '').trim();
+  const client = getLesSupabaseClient();
+  if (!cleanId || !client || typeof client.from !== 'function') return;
+
+  const chats = readUnifiedChats();
+  const thread = chats[cleanId];
+  if (!thread) return;
+
+  try {
+    const { data: existingRow, error: selErr } = await client
+      .from('records')
+      .select('collection, scope, rec_id, kind, pos, owner_login, data')
+      .eq('collection', 'les_chats')
+      .eq('rec_id', cleanId)
+      .maybeSingle();
+
+    if (selErr) {
+      console.warn('public.records select warning:', selErr);
+    }
+
+    const baseData = existingRow?.data && typeof existingRow.data === 'object'
+      ? existingRow.data
+      : {};
+
+    const mergedData = {
+      ...baseData,
+      __msgs: true,
+      teacherId: cleanId,
+      teacherName: thread.teacherName || baseData.teacherName || cleanId,
+      messages: Array.isArray(thread.messages) ? thread.messages : []
+    };
+
+    if (existingRow) {
+      const { error: updErr } = await client
+        .from('records')
+        .update({ data: mergedData })
+        .eq('collection', 'les_chats')
+        .eq('rec_id', cleanId);
+
+      if (updErr) {
+        console.warn('public.records les_chats update failed:', updErr);
+      }
+    } else {
+      const { error: insErr } = await client
+        .from('records')
+        .insert([{
+          collection: 'les_chats',
+          scope: '',
+          rec_id: cleanId,
+          kind: 'o',
+          pos: 0,
+          owner_login: cleanId,
+          data: mergedData
+        }]);
+
+      if (insErr) {
+        console.warn('public.records les_chats insert failed:', insErr);
+      }
+    }
+  } catch (err) {
+    console.warn('public.records les_chats sync error:', err);
+  }
+};
+
+const syncChatThreadToPublicRecords = window.syncChatThreadToPublicRecords;
+
+async function publishChatMessageToSupabase(teacherId) {
+  await window.syncChatThreadToPublicRecords(teacherId);
+}
+
+function extractMessagesFromRecordPayload(row = {}) {
+  const recId = String(row.rec_id || row.owner_login || '').trim();
+  const payload = row.data && typeof row.data === 'object' ? row.data : {};
+  const teacherId = String(payload.teacherId || payload.teacher_id || recId).trim();
+  const teacherName = String(payload.teacherName || payload.teacher_name || teacherId).trim();
+
+  const rawMsgs = Array.isArray(payload.messages)
+    ? payload.messages
+    : Array.isArray(payload.items)
+      ? payload.items
+      : [];
+
+  return { teacherId, teacherName, messages: rawMsgs };
+}
+
+function applyRealtimeRecordChatRow(row = {}) {
+  if (String(row.collection || '').trim() !== 'les_chats') return;
+
+  const { teacherId, teacherName, messages } = extractMessagesFromRecordPayload(row);
+  if (!teacherId) return;
+
+  let changed = false;
+  messages.forEach(msg => {
+    if (!msg || !msg.text) return;
+    const normalizedMsg = {
+      id: String(msg.id || '').trim() || createChatMessageId('rt'),
+      sender: msg.sender === 'admin' ? 'admin' : 'teacher',
+      senderName: msg.senderName || (msg.sender === 'admin' ? 'Principal Admin' : teacherName || teacherId),
+      text: String(msg.text || '').trim(),
+      timestamp: msg.timestamp || new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+    };
+
+    if (upsertMessageIntoLocalChats(teacherId, teacherName, normalizedMsg)) {
+      changed = true;
+    }
+  });
+
+  if (changed || typeof syncAllLiveChats === 'function') {
+    syncAllLiveChats();
+  }
+}
+
+async function fetchSupabaseChatMessages(teacherId = '') {
+  const client = getLesSupabaseClient();
+  if (!client || typeof client.from !== 'function' || lesChatSyncInProgress) return;
+
+  lesChatSyncInProgress = true;
+  try {
+    let query = client
+      .from('records')
+      .select('collection, scope, rec_id, kind, pos, owner_login, data')
+      .eq('collection', 'les_chats');
+
+    if (teacherId) {
+      query = query.eq('rec_id', String(teacherId).trim());
+    }
+
+    const { data, error } = await query;
+    if (error || !Array.isArray(data)) return;
+
+    data.forEach(row => {
+      applyRealtimeRecordChatRow(row);
+    });
+  } catch (err) {
+    console.warn('Supabase public.records chat fetch failed:', err);
+  } finally {
+    lesChatSyncInProgress = false;
+  }
+}
+
+function startPublicRecordsChatRealtime() {
+  const client = getLesSupabaseClient();
+  if (!client || typeof client.channel !== 'function') return;
+
+  if (lesRecordsChatChannel && typeof client.removeChannel === 'function') {
+    client.removeChannel(lesRecordsChatChannel);
+    lesRecordsChatChannel = null;
+  }
+
+  lesRecordsChatChannel = client
+    .channel('realtime:public-records-les-chats')
+    .on(
+      'postgres_changes',
+      {
+        event: '*',
+        schema: 'public',
+        table: 'records',
+        filter: 'collection=eq.les_chats'
+      },
+      payload => {
+        const nextRow = payload?.new || payload?.record;
+        if (nextRow) {
+          applyRealtimeRecordChatRow(nextRow);
+        }
+      }
+    )
+    .subscribe(status => {
+      console.log('les_chats realtime channel status:', status);
+    });
+}
+
+(function attachWindowLesChatsAutoSync() {
+  if (typeof writeUnifiedChats !== 'function') return;
+  if (writeUnifiedChats.__windowSyncAttached) return;
+
+  const origWriteUnifiedChats = writeUnifiedChats;
+  writeUnifiedChats = function(chats) {
+    const res = origWriteUnifiedChats.apply(this, arguments);
+    try {
+      const safeChats = chats && typeof chats === 'object' ? chats : {};
+      const ids = new Set(
+        [
+          window.currentActiveTeacherId,
+          typeof activeAdminChatTeacherId !== 'undefined' ? activeAdminChatTeacherId : '',
+          typeof activeChatTeacherKey !== 'undefined' ? activeChatTeacherKey : '',
+          typeof getCurrentTeacherChatIdSafe === 'function' ? getCurrentTeacherChatIdSafe() : '',
+          ...Object.keys(safeChats)
+        ]
+          .map(v => String(v || '').trim())
+          .filter(Boolean)
+      );
+
+      ids.forEach(id => {
+        if (
+          safeChats[id] &&
+          Array.isArray(safeChats[id].messages) &&
+          typeof window.syncChatThreadToPublicRecords === 'function'
+        ) {
+          window.syncChatThreadToPublicRecords(id);
+        }
+      });
+    } catch (err) {
+      console.warn('Window les_chats auto-sync failed:', err);
+    }
+    return res;
+  };
+  writeUnifiedChats.__windowSyncAttached = true;
+})();
+
+const baseSelectAdminChat = selectAdminChat;
+selectAdminChat = function(teacherId) {
+  const result = baseSelectAdminChat.apply(this, arguments);
+  if (teacherId) {
+    fetchSupabaseChatMessages(String(teacherId).trim());
+  }
+  return result;
+};
+
+window.addEventListener('storage', event => {
+  if (!event.key || event.key === LES_CHATS_STORAGE_KEY || event.key === LES_LEGACY_ADMIN_CHATS_KEY) {
+    syncAllLiveChats();
+  }
+});
+
+function initAllLesChatSystems() {
+  if (lesChatInitializedOnce) return;
+  lesChatInitializedOnce = true;
+
+  bindTeacherMessageScroll();
+  startPublicRecordsChatRealtime();
+  fetchSupabaseChatMessages();
+}
+
+if (document.readyState === 'loading') {
+  document.addEventListener('DOMContentLoaded', initAllLesChatSystems, { once: true });
+} else {
+  initAllLesChatSystems();
+}
 
 // ==================== PAYROLL FOR BOTH ADMIN AND TEACHER ====================
 const PAYROLL_PROFILE_KEY = 'les_teacher_salary_profile';
@@ -12421,3 +12742,284 @@ document.addEventListener('DOMContentLoaded', syncAdminPayrollViewportVisibility
   }
 })();
 
+// ==================== DIRECT CHAT -> public.records SYNC ====================
+(function bindDirectChatRecordSync() {
+  if (window.__directChatRecordSyncBound) return;
+  window.__directChatRecordSyncBound = true;
+
+  async function pushChatThreadToRecords(teacherId) {
+    const cleanId = String(teacherId || '').trim();
+    const client = window.supabaseClient || window.sb || window.supabase;
+    if (!cleanId) {
+      console.warn('[DirectRecordSync] Walang nahanap na teacherId.');
+      return;
+    }
+    if (!client || typeof client.from !== 'function') {
+      console.warn('[DirectRecordSync] Walang Supabase client.');
+      return;
+    }
+
+    let chats = {};
+    try {
+      chats = JSON.parse(localStorage.getItem('les_chats') || '{}');
+    } catch (err) {
+      console.warn('[DirectRecordSync] JSON parse error sa les_chats:', err);
+      return;
+    }
+
+    const thread = chats[cleanId];
+    if (!thread || !Array.isArray(thread.messages)) {
+      console.warn('[DirectRecordSync] Walang thread sa les_chats para sa:', cleanId);
+      return;
+    }
+
+    const { data: existing, error: selErr } = await client
+      .from('records')
+      .select('data')
+      .eq('collection', 'les_chats')
+      .eq('rec_id', cleanId)
+      .maybeSingle();
+
+    if (selErr) {
+      console.error('[DirectRecordSync] Select error:', selErr);
+      return;
+    }
+
+    const mergedData = {
+      ...(existing?.data && typeof existing.data === 'object' ? existing.data : {}),
+      __msgs: true,
+      teacherId: cleanId,
+      teacherName: thread.teacherName || cleanId,
+      messages: thread.messages
+    };
+
+    const res = existing
+      ? await client
+          .from('records')
+          .update({ data: mergedData })
+          .eq('collection', 'les_chats')
+          .eq('rec_id', cleanId)
+      : await client
+          .from('records')
+          .insert([{
+            collection: 'les_chats',
+            scope: '',
+            rec_id: cleanId,
+            kind: 'o',
+            pos: 0,
+            owner_login: cleanId,
+            data: mergedData
+          }]);
+
+    console.log('[DirectRecordSync] Result para sa', cleanId, 'msgs:', thread.messages.length, res);
+  }
+
+  window.pushChatThreadToRecords = pushChatThreadToRecords;
+
+  function resolveTargetTeacherId() {
+    if (typeof getCurrentTeacherChatIdSafe === 'function') {
+      const tId = getCurrentTeacherChatIdSafe();
+      if (tId) return String(tId).trim();
+    }
+    if (window.currentActiveTeacherId && String(window.currentActiveTeacherId).trim()) {
+      return String(window.currentActiveTeacherId).trim();
+    }
+    if (typeof activeAdminChatTeacherId !== 'undefined' && String(activeAdminChatTeacherId).trim()) {
+      return String(activeAdminChatTeacherId).trim();
+    }
+    if (typeof activeChatTeacherKey !== 'undefined' && String(activeChatTeacherKey).trim()) {
+      return String(activeChatTeacherKey).trim();
+    }
+    return '';
+  }
+
+  function wrapSendFn(fnName) {
+    const fn = window[fnName];
+    if (typeof fn !== 'function' || fn.__recordSyncWrapped) return;
+
+    window[fnName] = function() {
+      const beforeId = resolveTargetTeacherId();
+      const result = fn.apply(this, arguments);
+      setTimeout(() => {
+        const afterId = resolveTargetTeacherId() || beforeId;
+        pushChatThreadToRecords(afterId);
+      }, 200);
+      return result;
+    };
+    window[fnName].__recordSyncWrapped = true;
+  }
+
+  setTimeout(() => {
+    wrapSendFn('sendTeacherMessage');
+    wrapSendFn('sendAdminMessage');
+    wrapSendFn('submitTeacherChat');
+  }, 300);
+})();
+
+// ==================== RELIABLE AUTO-SYNC les_chats -> public.records ====================
+(function installReliableLesChatsSync() {
+  if (window.__reliableLesChatsSyncInstalled) return;
+  window.__reliableLesChatsSyncInstalled = true;
+
+  const pendingTimers = new Map();
+  let lastSnapshotJson = '';
+
+  function getClientSafe() {
+    return window.supabaseClient || window.sb || window.supabase || null;
+  }
+
+  function readChatsSafe() {
+    try {
+      const raw = localStorage.getItem('les_chats') || '{}';
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+    } catch (_) {
+      return {};
+    }
+  }
+
+  async function upsertTeacherChatThread(teacherId, threadObj) {
+    const cleanId = String(teacherId || '').trim();
+    const sbClient = getClientSafe();
+    if (!cleanId || !sbClient || typeof sbClient.from !== 'function') return;
+    if (!threadObj || !Array.isArray(threadObj.messages)) return;
+
+    try {
+      const { data: rows, error: selErr } = await sbClient
+        .from('records')
+        .select('id, scope, data')
+        .eq('collection', 'les_chats')
+        .eq('rec_id', cleanId);
+
+      if (selErr) {
+        console.warn('[ChatAutoSync] Select error for', cleanId, ':', selErr.message || selErr);
+        return;
+      }
+
+      const existingRow = Array.isArray(rows) && rows.length > 0 ? rows[0] : null;
+      const targetScope = existingRow && typeof existingRow.scope === 'string' ? existingRow.scope : '';
+      const existingData = existingRow && existingRow.data && typeof existingRow.data === 'object'
+        ? existingRow.data
+        : {};
+
+      const mergedData = {
+        ...existingData,
+        __msgs: true,
+        teacherId: cleanId,
+        teacherName: threadObj.teacherName || existingData.teacherName || cleanId,
+        messages: threadObj.messages
+      };
+
+      let writeRes;
+      if (existingRow && existingRow.id != null) {
+        writeRes = await sbClient
+          .from('records')
+          .update({ data: mergedData })
+          .eq('id', existingRow.id);
+      } else {
+        writeRes = await sbClient
+          .from('records')
+          .upsert(
+            [{
+              collection: 'les_chats',
+              scope: targetScope,
+              rec_id: cleanId,
+              kind: 'o',
+              pos: 0,
+              owner_login: cleanId,
+              data: mergedData
+            }],
+            { onConflict: 'collection,scope,rec_id' }
+          );
+      }
+
+      if (writeRes.error) {
+        console.warn('[ChatAutoSync] Write error for', cleanId, ':', writeRes.error.message || writeRes.error);
+      } else {
+        console.log('[ChatAutoSync] Saved to public.records ->', cleanId, '| msgs:', threadObj.messages.length);
+      }
+    } catch (err) {
+      console.warn('[ChatAutoSync] Unexpected error for', cleanId, ':', err);
+    }
+  }
+  function queueThreadSync(teacherId, threadObj) {
+    const cleanId = String(teacherId || '').trim();
+    if (!cleanId || !threadObj || !Array.isArray(threadObj.messages)) return;
+
+    clearTimeout(pendingTimers.get(cleanId));
+    const timer = setTimeout(() => {
+      pendingTimers.delete(cleanId);
+      upsertTeacherChatThread(cleanId, threadObj);
+    }, 180);
+    pendingTimers.set(cleanId, timer);
+  }
+
+  function scanAndSyncChangedThreads(explicitRawJson) {
+    let rawJson = typeof explicitRawJson === 'string' ? explicitRawJson : '';
+    if (!rawJson) {
+      try {
+        rawJson = localStorage.getItem('les_chats') || '{}';
+      } catch (_) {
+        return;
+      }
+    }
+
+    if (rawJson === lastSnapshotJson) return;
+    const prevSnapshotJson = lastSnapshotJson;
+    lastSnapshotJson = rawJson;
+
+    let currentChats = {};
+    let prevChats = {};
+    try { currentChats = JSON.parse(rawJson || '{}'); } catch (_) { return; }
+    try { prevChats = JSON.parse(prevSnapshotJson || '{}'); } catch (_) { prevChats = {}; }
+
+    if (!currentChats || typeof currentChats !== 'object') return;
+
+    Object.keys(currentChats).forEach(key => {
+      const currThread = currentChats[key];
+      const prevThread = prevChats[key];
+      if (!currThread || !Array.isArray(currThread.messages)) return;
+
+      const currLen = currThread.messages.length;
+      const prevLen = Array.isArray(prevThread?.messages) ? prevThread.messages.length : -1;
+      const currLastId = currLen > 0 ? String(currThread.messages[currLen - 1]?.id || '') : '';
+      const prevLastId = prevLen > 0 ? String(prevThread.messages[prevLen - 1]?.id || '') : '';
+      const currLastText = currLen > 0 ? String(currThread.messages[currLen - 1]?.text || '') : '';
+      const prevLastText = prevLen > 0 ? String(prevThread.messages[prevLen - 1]?.text || '') : '';
+
+      if (
+        !prevSnapshotJson ||
+        currLen !== prevLen ||
+        currLastId !== prevLastId ||
+        currLastText !== prevLastText
+      ) {
+        queueThreadSync(key, currThread);
+      }
+    });
+  }
+
+  // 1) Hook Storage.prototype.setItem
+  const storageProto = typeof Storage !== 'undefined' ? Storage.prototype : null;
+  if (storageProto && typeof storageProto.setItem === 'function' && !storageProto.setItem.__reliableLesChatsHook) {
+    const nativeSetItem = storageProto.setItem;
+    storageProto.setItem = function(key, value) {
+      const ret = nativeSetItem.apply(this, arguments);
+      if (this === window.localStorage && key === 'les_chats') {
+        scanAndSyncChangedThreads(typeof value === 'string' ? value : undefined);
+      }
+      return ret;
+    };
+    storageProto.setItem.__reliableLesChatsHook = true;
+  }
+
+  // 2) Lightweight watcher fallback in case a write happens before or outside setItem hook
+  try {
+    lastSnapshotJson = localStorage.getItem('les_chats') || '{}';
+  } catch (_) {
+    lastSnapshotJson = '{}';
+  }
+
+  setInterval(() => {
+    scanAndSyncChangedThreads();
+  }, 600);
+})();
