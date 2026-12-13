@@ -112,6 +112,99 @@ function resolveTeacherSg(rawGrade, rawRank, fallbackSg = 'SG-11') {
   return extractSgCode(fallbackSg) || String(fallbackSg || 'SG-11').trim();
 }
 
+// ==================== NUMERICAL SORT FOR TEACHER EMPLOYEE ID ====================
+(function installNumericalTeacherSort() {
+  if (window.__numericalTeacherSortInstalled) return;
+  window.__numericalTeacherSortInstalled = true;
+
+  function extractTrailingNumber(idStr) {
+    const m = String(idStr || '').trim().match(/(\d+)\s*$/);
+    return m ? parseInt(m[1], 10) : Number.MAX_SAFE_INTEGER;
+  }
+
+  function compareTeacherIdsNumerical(aId, bId) {
+    const aStr = String(aId || '').trim();
+    const bStr = String(bId || '').trim();
+    const prefixA = aStr.replace(/\d+\s*$/, '').toLowerCase();
+    const prefixB = bStr.replace(/\d+\s*$/, '').toLowerCase();
+
+    if (prefixA !== prefixB) {
+      return prefixA.localeCompare(prefixB);
+    }
+
+    const numA = extractTrailingNumber(aStr);
+    const numB = extractTrailingNumber(bStr);
+    if (numA !== numB) {
+      return numA - numB;
+    }
+
+    return aStr.localeCompare(bStr, undefined, { numeric: true, sensitivity: 'base' });
+  }
+
+  function sortTeacherArrayInPlace(arr) {
+    if (!Array.isArray(arr)) return;
+    arr.sort((a, b) => {
+      const idA = a && (a.id || a.employee_id || a.login_id || '');
+      const idB = b && (b.id || b.employee_id || b.login_id || '');
+      return compareTeacherIdsNumerical(idA, idB);
+    });
+  }
+
+  function sortRenderedTeacherTableRows() {
+    const rows = Array.from(document.querySelectorAll('table tbody tr'));
+    if (!rows.length) return;
+
+    const teacherRows = rows.filter((tr) => {
+      const firstCellText = (tr.cells && tr.cells[0] ? tr.cells[0].innerText || tr.cells[0].textContent : '').trim();
+      return /[A-Za-z]+-\d{4}-\d+/.test(firstCellText);
+    });
+
+    if (teacherRows.length < 2) return;
+    const tbody = teacherRows[0].parentElement;
+    if (!tbody) return;
+
+    const sorted = teacherRows.slice().sort((trA, trB) => {
+      const idA = (trA.cells[0]?.innerText || trA.cells[0]?.textContent || '').trim();
+      const idB = (trB.cells[0]?.innerText || trB.cells[0]?.textContent || '').trim();
+      return compareTeacherIdsNumerical(idA, idB);
+    });
+
+    const alreadyOrdered = sorted.every((el, idx) => el === teacherRows[idx]);
+    if (!alreadyOrdered) {
+      sorted.forEach((tr) => tbody.appendChild(tr));
+    }
+  }
+
+  function applyNumericalTeacherOrder() {
+    try {
+      if (typeof teachers !== 'undefined' && Array.isArray(teachers)) {
+        sortTeacherArrayInPlace(teachers);
+      }
+    } catch (_) {}
+
+    if (Array.isArray(window.teachers)) {
+      sortTeacherArrayInPlace(window.teachers);
+    }
+
+    try {
+      const raw = localStorage.getItem('les_teachers');
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) {
+          sortTeacherArrayInPlace(parsed);
+          localStorage.setItem('les_teachers', JSON.stringify(parsed));
+        }
+      }
+    } catch (_) {}
+
+    sortRenderedTeacherTableRows();
+  }
+
+  window.applyNumericalTeacherOrder = applyNumericalTeacherOrder;
+
+  setInterval(applyNumericalTeacherOrder, 700);
+})();
+
 // ==================== GLOBAL SEARCH ====================
 // 1. Admin Global Search (Filters tables, rows, and cards in the active admin view)
 function handleAdminGlobalSearch(query) {
@@ -6237,6 +6330,396 @@ if (document.readyState === 'loading') {
   initAllLesChatSystems();
 }
 
+// ==================== FULL MANUAL + AUTO DELETE CONVO (HEADER ONLY) ====================
+(function installFullManualAndAutoDeleteConvo() {
+  if (window.__fullManualAndAutoDeleteConvoInstalled) return;
+  window.__fullManualAndAutoDeleteConvoInstalled = true;
+
+  let knownTeacherIds = new Set();
+  let watcherInitialized = false;
+  let isPurging = false;
+
+  function getSupabaseClientSafe() {
+    return window.supabaseClient || window.sb || window.supabase || null;
+  }
+
+  function removeSidebarDeleteButtons() {
+    document.querySelectorAll('.btn-sidebar-delete-convo').forEach((btn) => btn.remove());
+  }
+
+  function cleanId(val) {
+    return String(val || '').trim();
+  }
+
+  function extractNumberAndPrefix(str) {
+    const s = cleanId(str);
+    const numMatch = s.match(/(\d+)\s*$/);
+    const num = numMatch ? parseInt(numMatch[1], 10) : null;
+    const prefix = s.replace(/\d+\s*$/, '').replace(/[^a-zA-Z]/g, '').toUpperCase();
+    return { num, prefix };
+  }
+
+  function findMatchingChatKeys(chatsObj, candidate) {
+    if (!chatsObj || typeof chatsObj !== 'object' || Array.isArray(chatsObj)) return [];
+    const target = cleanId(candidate);
+    if (!target) return [];
+    const targetLower = target.toLowerCase();
+    const targetParts = extractNumberAndPrefix(target);
+
+    const matched = new Set();
+
+    Object.entries(chatsObj).forEach(([key, val]) => {
+      const kStr = cleanId(key);
+      const kLower = kStr.toLowerCase();
+      const tId = val && typeof val === 'object' ? cleanId(val.teacherId || val.teacher_id || val.id) : '';
+      const tName = val && typeof val === 'object' ? cleanId(val.teacherName || val.teacher_name || val.name || val.full_name) : '';
+
+      if (
+        kStr === target ||
+        kLower === targetLower ||
+        (tId && tId.toLowerCase() === targetLower) ||
+        (tName && tName.toLowerCase() === targetLower)
+      ) {
+        matched.add(key);
+        return;
+      }
+
+      const kParts = extractNumberAndPrefix(kStr);
+      if (
+        targetParts.num !== null &&
+        kParts.num !== null &&
+        targetParts.num === kParts.num &&
+        (targetParts.prefix === 'LES' || targetParts.prefix === 'PES') &&
+        (kParts.prefix === 'LES' || kParts.prefix === 'PES')
+      ) {
+        matched.add(key);
+      }
+    });
+
+    return Array.from(matched);
+  }
+
+  function resolveActiveIdentifier(explicitId) {
+    if (explicitId && cleanId(explicitId)) {
+      return cleanId(explicitId);
+    }
+
+    if (window.currentActiveTeacherId && cleanId(window.currentActiveTeacherId)) {
+      return cleanId(window.currentActiveTeacherId);
+    }
+
+    try {
+      if (typeof activeAdminChatTeacherId !== 'undefined' && cleanId(activeAdminChatTeacherId)) {
+        return cleanId(activeAdminChatTeacherId);
+      }
+    } catch (_) {}
+
+    try {
+      if (typeof selectedTeacherId !== 'undefined' && cleanId(selectedTeacherId)) {
+        return cleanId(selectedTeacherId);
+      }
+    } catch (_) {}
+
+    const nameEl = document.getElementById('admin-active-chat-name');
+    const nameText = cleanId(nameEl && nameEl.textContent);
+    if (nameText && nameText !== 'Select a Teacher') {
+      return nameText;
+    }
+
+    return '';
+  }
+
+  function removeFromLocalStorageChats(identifier, matchedKeys) {
+    const targetLower = cleanId(identifier).toLowerCase();
+    const keysSet = new Set(Array.isArray(matchedKeys) ? matchedKeys : []);
+    let changed = false;
+
+    try {
+      const raw = localStorage.getItem('les_chats') || '{}';
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        Object.keys(parsed).forEach((k) => {
+          if (keysSet.has(k) || k === identifier || cleanId(k).toLowerCase() === targetLower) {
+            delete parsed[k];
+            changed = true;
+          }
+        });
+        if (changed) {
+          localStorage.setItem('les_chats', JSON.stringify(parsed));
+        }
+      }
+    } catch (err) {
+      console.warn('[DeleteConvo] localStorage les_chats error:', err);
+    }
+
+    return changed;
+  }
+
+  async function deleteFromSupabaseRecords(targetKeys) {
+    const client = getSupabaseClientSafe();
+    if (!client || typeof client.from !== 'function') {
+      return { ok: false, reason: 'No Supabase client found' };
+    }
+
+    const keys = Array.isArray(targetKeys) ? targetKeys.filter(Boolean) : [];
+    const results = [];
+
+    for (const targetKey of keys) {
+      try {
+        const mainRes = await client
+          .from('records')
+          .delete()
+          .eq('collection', 'les_chats')
+          .eq('rec_id', targetKey);
+
+        if (mainRes.error) {
+          console.warn('[DeleteConvo] records (les_chats) error:', mainRes.error.message || mainRes.error);
+        }
+
+        const subRes = await client
+          .from('records')
+          .delete()
+          .eq('collection', 'les_chats#m')
+          .like('rec_id', `${targetKey}::%`);
+
+        if (subRes.error) {
+          console.warn('[DeleteConvo] records (les_chats#m) error:', subRes.error.message || subRes.error);
+        }
+
+        results.push({ targetKey, mainRes, subRes });
+      } catch (err) {
+        console.warn('[DeleteConvo] Supabase delete error:', err);
+        results.push({ targetKey, error: err });
+      }
+    }
+
+    const hasError = results.some(
+      (r) => Boolean(r.error || (r.mainRes && r.mainRes.error) || (r.subRes && r.subRes.error))
+    );
+    return { ok: !hasError, results };
+  }
+
+  function refreshChatUiAfterDelete(identifier, matchedKeys) {
+    const targetLower = cleanId(identifier).toLowerCase();
+    const keysLower = new Set((Array.isArray(matchedKeys) ? matchedKeys : []).map((k) => cleanId(k).toLowerCase()));
+
+    const isSame = (val) => {
+      const s = cleanId(val).toLowerCase();
+      return Boolean(s) && (s === targetLower || keysLower.has(s));
+    };
+
+    if (isSame(window.currentActiveTeacherId)) {
+      window.currentActiveTeacherId = '';
+    }
+
+    try {
+      if (typeof activeAdminChatTeacherId !== 'undefined' && isSame(activeAdminChatTeacherId)) {
+        activeAdminChatTeacherId = '';
+      }
+    } catch (_) {}
+
+    const nameEl = document.getElementById('admin-active-chat-name');
+    const avatarEl = document.getElementById('admin-active-chat-avatar');
+    const msgBox = document.getElementById('admin-chat-messages-container');
+
+    if (nameEl && isSame(nameEl.textContent)) {
+      nameEl.textContent = 'Select a Teacher';
+      if (avatarEl) avatarEl.textContent = '--';
+      if (msgBox) {
+        msgBox.innerHTML =
+          '<div class="text-center text-gray-400 italic py-20">' +
+          '<i class="fa-solid fa-comments text-3xl mb-2 text-gray-300"></i>' +
+          '<p>Select Faculty member from the sidebar to view messages</p>' +
+          '</div>';
+      }
+    }
+
+    const sidebar = document.getElementById('admin-contacts-sidebar');
+    if (sidebar) {
+      Array.from(sidebar.children).forEach((row) => {
+        const attrId = cleanId(row.getAttribute('data-teacher-id') || row.getAttribute('data-id'));
+        const firstLine = cleanId((row.innerText || row.textContent || '').split('\n')[0]);
+        if (isSame(attrId) || isSame(firstLine)) {
+          row.remove();
+        }
+      });
+    }
+
+    ['renderAdminContactsSidebar', 'renderAdminChatList', 'renderAdminChats', 'filterAdminContacts'].forEach((fnName) => {
+      if (typeof window[fnName] === 'function') {
+        try {
+          if (fnName === 'filterAdminContacts') {
+            const searchEl = document.getElementById('adminChatSearch');
+            window[fnName](searchEl ? searchEl.value : '');
+          } else {
+            window[fnName]();
+          }
+        } catch (_) {}
+      }
+    });
+  }
+
+  async function purgeConversationSilently(identifier) {
+    const rawId = cleanId(identifier);
+    if (!rawId || isPurging) return { ok: false, deletedKeys: [] };
+
+    isPurging = true;
+    try {
+      let chatsObj = {};
+      try {
+        chatsObj = JSON.parse(localStorage.getItem('les_chats') || '{}') || {};
+      } catch (_) {
+        chatsObj = {};
+      }
+
+      const matched = findMatchingChatKeys(chatsObj, rawId);
+      const keysToDelete = matched.length ? matched : [rawId];
+
+      removeFromLocalStorageChats(rawId, keysToDelete);
+      const dbRes = await deleteFromSupabaseRecords(keysToDelete);
+      refreshChatUiAfterDelete(rawId, keysToDelete);
+
+      console.log('[DeleteConvo] Purged conversation for:', rawId, keysToDelete, dbRes);
+      return { ok: true, deletedKeys: keysToDelete, dbRes };
+    } finally {
+      isPurging = false;
+    }
+  }
+
+  async function deleteAdminConversation(explicitId) {
+    const identifier = resolveActiveIdentifier(explicitId);
+    if (!identifier) {
+      alert('Pumili muna ng conversation na ide-delete.');
+      return false;
+    }
+
+    const confirmed = confirm(`Permanently delete the conversation for "${identifier}"?`);
+    if (!confirmed) return false;
+
+    const result = await purgeConversationSilently(identifier);
+    return Boolean(result && result.ok);
+  }
+
+  window.deleteAdminConversation = deleteAdminConversation;
+  window.deleteTeacherConversationManual = deleteAdminConversation;
+  window.purgeConversationForTeacher = purgeConversationSilently;
+
+  // ==================== AUTO-DELETE WHEN TEACHER IS REMOVED ====================
+  function collectKnownTeacherIds() {
+    const ids = new Set();
+
+    Object.keys(localStorage).forEach((k) => {
+      if (k.startsWith('les_teacher_profile_')) {
+        const suffix = cleanId(k.replace('les_teacher_profile_', ''));
+        if (suffix && !['ADMIN-001', 'Dev-Host-01', '4321', 'PES-2026'].includes(suffix)) {
+          ids.add(suffix);
+        }
+      }
+    });
+
+    ['les_teachers', 'les_users'].forEach((lsKey) => {
+      try {
+        const raw = localStorage.getItem(lsKey);
+        if (!raw) return;
+        const arr = JSON.parse(raw);
+        if (!Array.isArray(arr)) return;
+        arr.forEach((item) => {
+          if (!item || typeof item !== 'object') return;
+          const role = cleanId(item.role).toLowerCase();
+          if (lsKey === 'les_users' && role && !['teacher', 'faculty'].includes(role)) return;
+          const id = cleanId(item.id || item.employee_id || item.login_id || item.username);
+          if (id) ids.add(id);
+        });
+      } catch (_) {}
+    });
+
+    return ids;
+  }
+
+  function checkTeacherDeletions() {
+    const currentIds = collectKnownTeacherIds();
+
+    if (!watcherInitialized) {
+      knownTeacherIds = currentIds;
+      watcherInitialized = true;
+      return;
+    }
+
+    if (currentIds.size > 0) {
+      knownTeacherIds.forEach((prevId) => {
+        if (!currentIds.has(prevId)) {
+          purgeConversationSilently(prevId);
+        }
+      });
+    }
+
+    knownTeacherIds = currentIds;
+  }
+
+  const storageProto = typeof Storage !== 'undefined' ? Storage.prototype : null;
+  if (storageProto && typeof storageProto.removeItem === 'function' && !storageProto.removeItem.__fullAutoDeleteHook) {
+    const origRemoveItem = storageProto.removeItem;
+    storageProto.removeItem = function (key) {
+      const out = origRemoveItem.apply(this, arguments);
+      if (this === window.localStorage && typeof key === 'string' && key.startsWith('les_teacher_profile_')) {
+        const removedId = cleanId(key.replace('les_teacher_profile_', ''));
+        if (removedId) {
+          purgeConversationSilently(removedId);
+        }
+      }
+      return out;
+    };
+    storageProto.removeItem.__fullAutoDeleteHook = true;
+  }
+
+  // ==================== HEADER-ONLY DELETE BUTTON ====================
+  function syncHeaderDeleteButton() {
+    removeSidebarDeleteButtons();
+
+    const nameEl = document.getElementById('admin-active-chat-name');
+    if (!nameEl) return;
+
+    const headerBar = nameEl.closest('.border-b') || (nameEl.parentElement && nameEl.parentElement.parentElement);
+    if (!headerBar) return;
+
+    let btn = document.getElementById('btnDeleteActiveAdminConvo');
+    if (!btn) {
+      btn = document.createElement('button');
+      btn.id = 'btnDeleteActiveAdminConvo';
+      btn.type = 'button';
+      btn.innerHTML = '<i class="fa-solid fa-trash mr-1"></i>Delete Convo';
+      btn.className =
+        'px-3 py-1.5 rounded-lg border border-red-300 bg-red-50 text-red-700 hover:bg-red-100 text-xs font-bold cursor-pointer transition shrink-0';
+      btn.addEventListener('click', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        deleteAdminConversation();
+      });
+      headerBar.appendChild(btn);
+    }
+
+    const currentText = cleanId(nameEl.textContent);
+    const hasActiveTeacher = Boolean(currentText && currentText !== 'Select a Teacher');
+    btn.style.display = hasActiveTeacher ? 'inline-flex' : 'none';
+    btn.style.alignItems = 'center';
+  }
+
+  function startWatcher() {
+    syncHeaderDeleteButton();
+    checkTeacherDeletions();
+    setInterval(() => {
+      syncHeaderDeleteButton();
+      checkTeacherDeletions();
+    }, 600);
+  }
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', startWatcher);
+  } else {
+    startWatcher();
+  }
+})();
+
 // ==================== PAYROLL FOR BOTH ADMIN AND TEACHER ====================
 const PAYROLL_PROFILE_KEY = 'les_teacher_salary_profile';
 const PAYROLL_LEGACY_PROFILE_KEY = 'les_teacher_payroll_profile';
@@ -11859,7 +12342,7 @@ window.updatePassword = function () {
 
     grid.innerHTML = '';
     if (!mine.length) {
-      grid.innerHTML = '<div class="col-span-full p-8 text-center text-gray-400 italic text-xs border border-dashed border-gray-200 rounded-xl">Wala pang seminar na naka-assign. Pwede ka ring mag-upload ng certificate sa itaas.</div>';
+      grid.innerHTML = '<div class="col-span-full p-8 text-center text-gray-400 italic text-xs border border-dashed border-gray-200 rounded-xl">No seminar has been assigned yet. You may also upload a certificate above.</div>';
       return;
     }
 
@@ -13023,3 +13506,4 @@ document.addEventListener('DOMContentLoaded', syncAdminPayrollViewportVisibility
     scanAndSyncChangedThreads();
   }, 600);
 })();
+
